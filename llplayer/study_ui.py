@@ -216,12 +216,17 @@ class TranscriptDelegate(QStyledItemDelegate):
         rect = option.rect
         painter.save()
         if option.state & QStyle.StateFlag.State_Selected:
-            painter.fillRect(rect, QColor("#253951"))
-            painter.fillRect(rect.x(), rect.y(), 3, rect.height(), QColor("#85bdff"))
-        painter.setPen(QColor("#282f3c"))
-        painter.drawLine(rect.bottomLeft(), rect.bottomRight())
+            painter.fillRect(rect, QColor("#22344b"))
+            painter.setRenderHint(painter.RenderHint.Antialiasing, True)
+            painter.setBrush(QColor("#85bdff"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(rect.x() + 3, rect.y() + 6, 3, max(12, rect.height() - 12), 1.5, 1.5)
+        elif option.state & QStyle.StateFlag.State_MouseOver:
+            painter.fillRect(rect, QColor("#212b3b"))
+        painter.setPen(QColor("#262f3e"))
+        painter.drawLine(rect.left() + 14, rect.bottom(), rect.right() - 14, rect.bottom())
         painter.translate(rect.topLeft())
-        painter.setPen(QColor("#adc1da"))
+        painter.setPen(QColor("#8fa6c4"))
         clock_font = painter.font()
         clock_font.setFamily("Menlo")
         clock_font.setPixelSize(11)

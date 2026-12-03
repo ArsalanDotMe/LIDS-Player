@@ -282,7 +282,8 @@ def extract_subtitles(source, stream_index, emit=None, cancel=None):
                         if getattr(rect, "ass", None):
                             text = text.split(",", 8)[-1]
                         from .subtitle_text import styled_ass
-                        cue = Cue(start, end, clean_ass(text), markup=styled_ass(text))
+                        from .core import parse_ass_karaoke
+                        cue = Cue(start, end, clean_ass(text), markup=styled_ass(text), words=parse_ass_karaoke(text, start, end))
                     if cue.end <= cue.start:
                         cue.end = cue.start + 4000
                     cues.append(cue)
@@ -292,27 +293,146 @@ def extract_subtitles(source, stream_index, emit=None, cancel=None):
 
 
 class ResolvedURL(str):
-    def __new__(cls, url, audio_url='', headers=None):
+    def __new__(cls, url, audio_url='', headers=None, audio_headers=None, subtitles=None):
         result = super().__new__(cls, url)
         result.audio_url = audio_url
         result.headers = dict(headers or {})
+        result.audio_headers = dict(audio_headers or headers or {})
+        result.subtitles = list(subtitles or [])
         return result
 
 
-def resolve_url(url, quality='Compatible'):
+_SUBTITLE_EXT_PRIORITY = ("json3", "vtt", "srt", "srv3", "ttml")
+
+
+def _extract_online_subtitles(info: dict) -> list[dict]:
+    """Normalize yt-dlp manual subtitles and automatic captions, preferring word-timed json3."""
+    tracks: list[dict] = []
+    base_headers = dict(info.get("http_headers") or {})
+    for auto, bucket_key in ((False, "subtitles"), (True, "automatic_captions")):
+        bucket = info.get(bucket_key) or {}
+        if not isinstance(bucket, dict):
+            continue
+        for lang_code, formats in bucket.items():
+            if not isinstance(formats, list) or not formats:
+                continue
+            chosen = None
+            for ext in _SUBTITLE_EXT_PRIORITY:
+                chosen = next((f for f in formats if isinstance(f, dict) and f.get("ext") == ext and f.get("url")), None)
+                if chosen:
+                    break
+            if not chosen:
+                chosen = next((f for f in formats if isinstance(f, dict) and f.get("url")), None)
+            if not chosen:
+                continue
+            name = chosen.get("name") or lang_code
+            title = f"{name} (Auto)" if auto else str(name)
+            tracks.append(dict(
+                language=str(lang_code),
+                title=title,
+                url=str(chosen["url"]),
+                ext=str(chosen.get("ext") or "vtt"),
+                auto=auto,
+                headers=dict(chosen.get("http_headers") or base_headers),
+            ))
+    return tracks
+
+
+def parse_youtube_json3(payload: bytes | str) -> Timeline:
+    """Parse YouTube json3 timed captions with exact per-word karaoke timestamps."""
+    data = json.loads(payload.decode("utf-8-sig") if isinstance(payload, bytes) else payload)
+    events = data.get("events") or []
+    cues: list[Cue] = []
+    for idx, event in enumerate(events):
+        segs = event.get("segs")
+        if not segs or "tStartMs" not in event:
+            continue
+        start = int(event["tStartMs"])
+        duration = int(event.get("dDurationMs") or 0)
+        if duration <= 0:
+            next_start = next((int(e["tStartMs"]) for e in events[idx + 1:] if "tStartMs" in e and e.get("segs")), start + 3000)
+            duration = max(500, min(5000, next_start - start))
+        end = start + duration
+        raw_pieces: list[tuple[int, str]] = []
+        full_parts: list[str] = []
+        for seg in segs:
+            utf8 = seg.get("utf8", "")
+            if not utf8:
+                continue
+            full_parts.append(utf8)
+            cleaned = utf8.replace("\n", " ")
+            if cleaned.strip():
+                offset = int(seg.get("tOffsetMs") or 0)
+                raw_pieces.append((start + offset, cleaned.strip()))
+        text = "".join(full_parts).strip()
+        if not text:
+            continue
+        words: list[tuple[int, int, str]] | None = None
+        if len(raw_pieces) > 1 or (raw_pieces and raw_pieces[0][0] > start):
+            words = []
+            for wi, (wstart, wtext) in enumerate(raw_pieces):
+                wend = raw_pieces[wi + 1][0] if wi + 1 < len(raw_pieces) else end
+                words.append((wstart, max(wstart + 1, wend), wtext))
+        cues.append(Cue(start, max(start + 1, end), text, words=words))
+    # Prevent overlapping auto-caption rolling cues from colliding awkwardly
+    for i in range(len(cues) - 1):
+        if cues[i].end > cues[i + 1].start and cues[i + 1].start > cues[i].start + 100:
+            cues[i].end = cues[i + 1].start
+    return Timeline(cues)
+
+
+def load_remote_subtitles(track: dict) -> Timeline:
+    """Download and parse an online/YouTube subtitle track (json3, VTT, SRT, etc.)."""
+    headers = dict(track.get("headers") or {})
+    with httpx.Client(timeout=20.0, follow_redirects=True) as client:
+        response = client.get(track["url"], headers=headers)
+        response.raise_for_status()
+        content = response.content
+    ext = (track.get("ext") or "").lower()
+    if ext == "json3" or content.lstrip().startswith(b"{"):
+        return parse_youtube_json3(content)
+    suffix = f".{ext}" if ext in ("vtt", "srt", "ass", "ssa") else ".vtt"
+    with tempfile.TemporaryDirectory(prefix="llplayer-remote-sub-") as folder:
+        path = Path(folder) / ("captions" + suffix)
+        path.write_bytes(content)
+        return Timeline.load(str(path))
+
+
+def resolve_url(url, quality='Compatible', cookies_browser=''):
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise ValueError("Enter an HTTP or HTTPS video URL.")
     import yt_dlp
-    selector = 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best' if quality == 'Highest' else 'best[ext=mp4]/best'
-    with yt_dlp.YoutubeDL({"format": selector, "quiet": True, "noplaylist": True}) as dl:
+    selector = (
+        'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best'
+        if quality == 'Highest'
+        else 'best[ext=mp4][vcodec!=none][acodec!=none]/bestvideo[ext=mp4][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best'
+    )
+    js_runtimes = {name: {} for name in ("deno", "node", "bun", "qjs", "quickjs") if shutil.which(name)}
+    opts = {
+        "format": selector,
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "writesubtitles": False,
+        "writeautomaticsub": False,
+    }
+    if js_runtimes:
+        opts["js_runtimes"] = js_runtimes
+        opts["remote_components"] = ["ejs:github"]
+    if cookies_browser and cookies_browser != "None":
+        opts["cookiesfrombrowser"] = (cookies_browser.lower(),)
+    with yt_dlp.YoutubeDL(opts) as dl:
         info = dl.extract_info(url, download=False)
+        subtitles = _extract_online_subtitles(info)
         streams = info.get('requested_formats') or []
         if len(streams) > 1:
             video = next((stream for stream in streams if stream.get('vcodec') != 'none'), streams[0])
             audio = next((stream for stream in streams if stream.get('acodec') != 'none' and stream.get('vcodec') == 'none'), streams[-1])
-            return ResolvedURL(video['url'], audio['url'], info.get('http_headers')), info.get('title', url)
-        return ResolvedURL(info['url'], headers=info.get('http_headers')), info.get('title', url)
+            v_headers = video.get('http_headers') or info.get('http_headers')
+            a_headers = audio.get('http_headers') or info.get('http_headers')
+            return ResolvedURL(video['url'], audio['url'], v_headers, a_headers, subtitles), info.get('title', url)
+        return ResolvedURL(info['url'], headers=info.get('http_headers'), subtitles=subtitles), info.get('title', url)
 
 
 def audio_chunk(source, start, duration, path, cancel=None):
@@ -365,12 +485,23 @@ def transcribe_chunk(source, start, duration, settings, emit=None, cancel=None):
                 _models[key] = WhisperModel(settings["asr_model"], device=device, compute_type=compute, cpu_threads=settings.get("asr_threads", 4))
         if cancel and cancel.is_set():
             return []
-        segments, _ = _models[key].transcribe(str(path), language=language, vad_filter=True, beam_size=settings.get("asr_beam_size", 5), task="translate" if settings.get("asr_translate", False) else "transcribe")
+        segments, _ = _models[key].transcribe(
+            str(path), language=language, vad_filter=True,
+            beam_size=settings.get("asr_beam_size", 5),
+            word_timestamps=True,
+            task="translate" if settings.get("asr_translate", False) else "transcribe",
+        )
         cues = []
         for segment in segments:
             if cancel and cancel.is_set():
                 break
-            cue = Cue(round((start + segment.start) * 1000), round((start + segment.end) * 1000), segment.text.strip())
+            words = None
+            if getattr(segment, "words", None):
+                words = [
+                    (round((start + w.start) * 1000), max(round((start + w.start) * 1000) + 1, round((start + w.end) * 1000)), w.word.strip())
+                    for w in segment.words if getattr(w, "word", "").strip()
+                ] or None
+            cue = Cue(round((start + segment.start) * 1000), round((start + segment.end) * 1000), segment.text.strip(), words=words)
             cues.append(cue)
             if emit:
                 emit(cue)
