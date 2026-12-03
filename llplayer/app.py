@@ -24,6 +24,12 @@ from . import components as ui
 from .core import Settings, Timeline, Cue, DEFAULT_SHORTCUTS
 from . import services
 from .subtitle_text import SubtitleLabel
+from .subtitle_overlay import StudySubtitleOverlay, WordPopover, StudyStyleDialog
+from .linguistics import WordToken, analyze_subtitle, assign_word_timings, word_emoji
+from .study_store import (
+    AnkiCard, VocabularyStore, explain_with_ai, fetch_tts_audio,
+    lookup_dictionary, send_to_anki_connect, speak_offline_fallback,
+)
 from .native_tools import executable
 from .playback import PlaybackTools
 from .media_proxy import MediaProxy
@@ -75,10 +81,14 @@ class VideoCanvas(QGraphicsView):
         if self.proxy:
             self.proxy.widget().setFixedWidth(width)
             box = self.proxy.widget()
+            maximum = max(60, width - 48)
             for label in box.findChildren(SubtitleLabel):
-                maximum = max(60, width - 48)
                 text_width = max((label.fontMetrics().horizontalAdvance(line) for line in label.text().splitlines()), default=0)
                 label.setFixedWidth(min(maximum, text_width + 32))
+            for overlay in box.findChildren(StudySubtitleOverlay):
+                inner_max = max(180, width - 96)
+                overlay.setMaximumWidth(max(220, width - 40))
+                overlay.fit_width(inner_max)
             box.adjustSize()
             horizontal, vertical, anchor = self.placement
             box_height = self.proxy.widget().height()
@@ -130,18 +140,23 @@ class SettingsDialog(QDialog):
         self.owner = owner or parent
         self.account_base = settings.data.get("opensubtitles_base", "")
         self.setWindowTitle("Settings")
-        self.resize(640, 650)
+        self.resize(690, 660)
         self.settings = settings
         self.fields = {}
         self._profiles = json.loads(json.dumps(settings.data["provider_profiles"]))
         self._provider = settings.data["provider"]
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
         content = QHBoxLayout()
+        content.setContentsMargins(0, 0, 0, 0)
+        content.setSpacing(0)
         layout.addLayout(content, 1)
         sections = QListWidget()
         self.sections = sections
+        sections.setObjectName("SettingsNav")
         sections.setAccessibleName("Settings sections")
-        sections.setFixedWidth(135)
+        sections.setFixedWidth(162)
         pages = QStackedWidget()
         content.addWidget(sections)
         content.addWidget(pages, 1)
@@ -154,6 +169,8 @@ class SettingsDialog(QDialog):
         self.languages = LanguageFields(settings)
         language_page = QWidget()
         language_layout = QVBoxLayout(language_page)
+        language_layout.setContentsMargins(24, 18, 24, 18)
+        language_layout.setSpacing(14)
         heading = QLabel("Languages")
         heading.setObjectName("Heading")
         language_layout.addWidget(heading)
@@ -161,16 +178,22 @@ class SettingsDialog(QDialog):
         language_layout.addStretch()
         add_page(language_page, "Languages")
         groups = {
+            "Study & Anki": ["subtitle_style", "karaoke_mode", "show_readings", "show_romanization", "color_noun_gender", "blur_translation", "subtitle_box_style", "anki_connect_url", "anki_deck", "anki_model"],
             "Subtitles": ["font_size", "secondary_size", "subtitle_encoding", "bottom", "gap", "font_family", "secondary_font_family", "font_stretch", "secondary_font_stretch", "font_weight", "secondary_font_weight", "font_bold", "secondary_bold", "font_italic", "secondary_italic", "primary_color", "secondary_color", "subtitle_background", "subtitle_opacity", "subtitle_stroke", "subtitle_stroke_width", "subtitle_safe_margin", "subtitle_horizontal", "subtitle_vertical", "subtitle_anchor", "bitmap_scale", "secondary_bitmap_scale", "auto_copy", "auto_pause", "pause_on_lookup", "search_url", "search_urls", "accent", "background"],
             "Translation": ["provider", "source", "target", "endpoint", "model", "api_key", "azure_region", "translation_track", "context_lines", "translation_prompt"],
             "Speech & OCR": ["asr_engine", "asr_model", "whisper_cli", "whisper_model", "asr_chunk_seconds", "asr_device", "asr_compute", "asr_threads", "asr_beam_size", "asr_translate", "asr_gpu", "asr_track", "ocr_engine", "ocr_language"],
             "Downloads": ["opensubtitles_key", "opensubtitles_token"],
-            "Playback": ["online_quality", "audio_device", "audio_languages", "default_volume", "video_aspect", "custom_aspect", "audio_delay", "video_acceleration", "always_on_top"],
+            "Playback": ["online_quality", "yt_cookies_browser", "audio_device", "audio_languages", "default_volume", "video_aspect", "custom_aspect", "audio_delay", "video_acceleration", "always_on_top"],
         }
         labels = {"audio_languages": "Preferred audio languages (comma-separated codes)", "default_volume": "Startup volume (%)", "custom_aspect": "Custom aspect ratio (width:height)", "asr_device": "faster-whisper device", "asr_gpu": "whisper.cpp GPU acceleration", "asr_translate": "Translate speech into English", "subtitle_vertical": "Vertical position (%)", "subtitle_horizontal": "Horizontal position (%)", "subtitle_anchor": "Vertical alignment", "search_urls": "Additional searches (JSON)", "bottom": "Bottom margin", "gap": "Subtitle spacing", "auto_copy": "Copy current subtitle automatically",
                   "auto_pause": "Pause at subtitle end", "search_url": "Word search URL ({word})", "source": "Source language (auto or code)",
                   "target": "Target language code", "endpoint": "API base URL", "whisper_model": "whisper.cpp model path",
-                  "asr_model": "faster-whisper model", "secondary_size": "Secondary font size", "font_size": "Primary font size"}
+                  "asr_model": "faster-whisper model", "secondary_size": "Secondary font size", "font_size": "Primary font size",
+                  "subtitle_style": "Subtitle word style", "karaoke_mode": "Karaoke highlighting", "show_readings": "Readings above words (furigana)",
+                  "show_romanization": "Romanization below words", "color_noun_gender": "Color nouns by gender (DE / FR / ES)",
+                  "blur_translation": "Blur translation to test yourself", "subtitle_box_style": "Backdrop style",
+                  "anki_connect_url": "AnkiConnect URL", "anki_deck": "Anki deck name", "anki_model": "Anki note type",
+                  "yt_cookies_browser": "Online video browser cookies"}
         for group, keys in groups.items():
             page = QWidget()
             form = QFormLayout(page)
@@ -181,8 +204,9 @@ class SettingsDialog(QDialog):
             form.addRow(title)
             for key in keys:
                 value = settings.data[key]
-                choices = {"video_aspect": ["Auto", "Stretch", "16:9", "4:3", "1:1", "21:9", "Custom"], "online_quality": ["Compatible", "Highest"], "asr_device": ["auto", "cpu", "cuda"], "asr_compute": ["default", "int8", "float16", "float32"],
-                           "ocr_engine": ["Auto", "Tesseract", "Apple Vision"], "subtitle_anchor": ["Top", "Center", "Bottom"], "asr_track": ["Primary", "Secondary"], "translation_track": ["Primary", "Secondary"]}
+                choices = {"video_aspect": ["Auto", "Stretch", "16:9", "4:3", "1:1", "21:9", "Custom"], "online_quality": ["Compatible", "Highest"], "yt_cookies_browser": ["None", "Chrome", "Firefox", "Safari", "Edge", "Brave"], "asr_device": ["auto", "cpu", "cuda"], "asr_compute": ["default", "int8", "float16", "float32"],
+                           "ocr_engine": ["Auto", "Tesseract", "Apple Vision"], "subtitle_anchor": ["Top", "Center", "Bottom"], "asr_track": ["Primary", "Secondary"], "translation_track": ["Primary", "Secondary"],
+                           "subtitle_style": ["Tiles", "Calm", "Classic"], "karaoke_mode": ["Word", "Sweep", "Off"], "subtitle_box_style": ["Card", "Solid", "Minimal"]}
                 if key == 'audio_device':
                     field = QComboBox()
                     field.addItem('System default', '')
@@ -215,17 +239,27 @@ class SettingsDialog(QDialog):
                         field.setEchoMode(QLineEdit.EchoMode.Password)
                 self.fields[key] = field
                 form.addRow(labels.get(key, key.replace("_", " ").capitalize()), field)
+            if group == "Study & Anki":
+                note = QLabel("Shortcuts: B blurs translation, K cycles karaoke (Word / Sweep / Off), G cycles style (Tiles / Calm / Classic).\nCards sent via + Anki sync to AnkiConnect when open and always save locally for .tsv export.")
+                note.setObjectName("Muted")
+                note.setWordWrap(True)
+                note.setStyleSheet("font-size: 12px; padding-top: 4px;")
+                form.addRow(note)
             if group == "Downloads":
                 login = ui.Button("Sign in to OpenSubtitles…")
                 login.clicked.connect(self.login_opensubtitles)
                 form.addRow(login)
             if group == "Translation":
-                note = QLabel("Google needs no key. For other providers, set the base URL, model and key as needed.\nLocal models receive the preceding subtitles as context.")
+                note = QLabel("Google needs no key. For other providers, set the base URL, model and key as needed.\nLocal models receive the preceding subtitles as context and power Explain with AI.")
+                note.setObjectName("Muted")
                 note.setWordWrap(True)
+                note.setStyleSheet("font-size: 12px; padding-top: 4px;")
                 form.addRow(note)
             if group == "Speech & OCR":
                 note = QLabel("faster-whisper downloads the selected model on first use.\nThe app includes native speech and OCR tools. Choose a model before generating subtitles.")
+                note.setObjectName("Muted")
                 note.setWordWrap(True)
+                note.setStyleSheet("font-size: 12px; padding-top: 4px;")
                 form.addRow(note)
                 download = ui.Button("Download Whisper model…")
                 download.clicked.connect(self.download_model)
@@ -240,6 +274,8 @@ class SettingsDialog(QDialog):
         self.fields["provider"].currentTextChanged.connect(self.change_provider)
         page = QWidget()
         form = QFormLayout(page)
+        form.setContentsMargins(24, 18, 24, 18)
+        form.setVerticalSpacing(8)
         self.bindings = {}
         for action, defaults in DEFAULT_SHORTCUTS.items():
             field = QLineEdit("; ".join(settings.data["shortcuts"].get(action, defaults)))
@@ -250,10 +286,15 @@ class SettingsDialog(QDialog):
         scroll.setWidget(page)
         add_page(scroll, "Shortcuts")
         sections.setCurrentRow(0)
+        footer_bar = QWidget()
+        footer_bar.setObjectName("Controls")
+        footer_layout = QHBoxLayout(footer_bar)
+        footer_layout.setContentsMargins(18, 12, 18, 12)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.commit)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        footer_layout.addWidget(buttons)
+        layout.addWidget(footer_bar)
 
     def change_provider(self, provider):
         keys = ('endpoint', 'model', 'api_key', 'azure_region')
@@ -375,6 +416,11 @@ class Window(QMainWindow):
         self.url_request = 0
         self.media_path = ""
         self.tracks = []
+        self.online_subtitles = []
+        self.vocab = VocabularyStore(self.settings.path.parent / "vocabulary.json")
+        self._tts_player = None
+        self._tts_audio = None
+        self._last_study_key = None
         self.translation_enabled = False
         self.fallback_active = False
         self.translation_run = 0
@@ -429,6 +475,9 @@ class Window(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(200)
+        self.karaoke_timer = QTimer(self)
+        self.karaoke_timer.timeout.connect(self.update_karaoke_progress)
+        self.karaoke_timer.start(40)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -474,10 +523,11 @@ class Window(QMainWindow):
         brand = QLabel("LIDS Player")
         brand.setObjectName("Brand")
         top.addWidget(brand)
-        divider = QLabel()
-        divider.setFixedSize(1, 14)
-        divider.setObjectName("Divider")
-        top.addWidget(divider)
+        self.title_divider = QLabel()
+        self.title_divider.setFixedSize(1, 14)
+        self.title_divider.setObjectName("Divider")
+        self.title_divider.hide()
+        top.addWidget(self.title_divider)
         self.media_title = QLabel("")
         self.media_title.setObjectName("MediaTitle")
         self.media_title.setTextFormat(Qt.TextFormat.PlainText)
@@ -507,23 +557,63 @@ class Window(QMainWindow):
         stage_layout.addWidget(self.stage_pages, 1)
         welcome = QWidget()
         welcome.setObjectName("Welcome")
-        opening = QVBoxLayout(welcome)
+        welcome_outer = QVBoxLayout(welcome)
+        welcome_outer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        welcome_card = QFrame()
+        welcome_card.setObjectName("WelcomeCard")
+        welcome_card.setMinimumWidth(530)
+        welcome_card.setMaximumWidth(560)
+        opening = QVBoxLayout(welcome_card)
         opening.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        opening.setContentsMargins(36, 34, 36, 32)
+        opening.setSpacing(12)
         mark = QLabel()
         mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        mark.setPixmap(QIcon(str(Path(__file__).parent / "assets/icon.png")).pixmap(64, 64))
+        mark.setPixmap(QIcon(str(Path(__file__).parent / "assets/icon.png")).pixmap(68, 68))
         opening.addWidget(mark)
         title = QLabel("Open a video or audio file")
         title.setObjectName("Heading")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         opening.addWidget(title)
+        subtitle = QLabel("Drop a local video or subtitle file here, or paste a YouTube URL.")
+        subtitle.setObjectName("Muted")
+        subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        subtitle.setWordWrap(True)
+        subtitle.setStyleSheet("font-size: 13px; padding-bottom: 6px;")
+        opening.addWidget(subtitle)
         choices = QHBoxLayout()
+        choices.setSpacing(10)
+        choices.setAlignment(Qt.AlignmentFlag.AlignCenter)
         opening.addLayout(choices)
-        self.button("Open file…", self.open_file, choices).setObjectName("PrimaryAction")
-        self.button("Open URL…", self.open_url, choices)
+        open_file_btn = self.button("Open file…", self.open_file, choices)
+        open_file_btn.setObjectName("PrimaryAction")
+        open_file_btn.setMinimumWidth(144)
+        open_url_btn = self.button("Open URL…", self.open_url, choices)
+        open_url_btn.setMinimumWidth(144)
+        badges_row = QHBoxLayout()
+        badges_row.setSpacing(8)
+        badges_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badges_row.setContentsMargins(0, 10, 0, 0)
+        for pill in ("Karaoke", "Readings", "Gender colors", "Blur", "Anki & AI"):
+            badge = QLabel(pill)
+            badge.setObjectName("WelcomeBadge")
+            badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            badges_row.addWidget(badge)
+        opening.addLayout(badges_row)
+        welcome_outer.addWidget(welcome_card, 0, Qt.AlignmentFlag.AlignCenter)
         self.stage_pages.addWidget(welcome)
         self.stage_pages.addWidget(self.video)
         self.subtitle_box = QWidget()
         subtitles_layout = QVBoxLayout(self.subtitle_box)
+        self.study_overlay = StudySubtitleOverlay()
+        self.study_overlay.karaoke.known_checker = lambda tok: self.vocab.is_known(
+            self.language_code(self.study_slot()), tok.text, tok.lemma
+        )
+        self.study_overlay.karaoke.wordClicked.connect(
+            lambda tok, anchor: self.lookup(tok.text, self.study_slot(), token=tok, anchor=anchor)
+        )
+        self.study_overlay.karaoke.contextRequested.connect(self.study_context_menu)
+        self.study_overlay.hide()
         self.labels = []
         self.bitmap_labels = []
         for slot in range(2):
@@ -544,6 +634,7 @@ class Window(QMainWindow):
             self.labels.append(label)
         subtitles_layout.insertWidget(0, self.labels[1], 0, Qt.AlignmentFlag.AlignHCenter)
         subtitles_layout.insertWidget(0, self.bitmap_labels[1])
+        subtitles_layout.addWidget(self.study_overlay, 0, Qt.AlignmentFlag.AlignHCenter)
         self.video.set_subtitles(self.subtitle_box)
         self.splitter.addWidget(stage)
         self.sidebar = QWidget()
@@ -695,9 +786,24 @@ class Window(QMainWindow):
         self.track_headings = {}
         self.track_sources = {}
         self.change_buttons = {}
-        subtitles = self.button("Subtitles", self.track_dialog.show, row)
-        subtitles.setProperty("variant", "quiet")
-        subtitles.setIcon(QIcon(str(Path(__file__).parent / "assets/subs.svg")))
+        from PySide6.QtCore import QSize
+        row.setSpacing(6)
+        self.study_dialog = StudyStyleDialog(self.settings, self.vocab, self)
+        self.study_dialog.changed.connect(self._on_study_style_changed)
+        self.study_dialog.exportAnkiRequested.connect(self.export_anki_deck)
+        self.blur_button = ui.Button("Blur", self.toggle_blur_translation, kind="quiet", symbol="blur")
+        self.blur_button.setIconSize(QSize(16, 16))
+        self.blur_button.setCheckable(True)
+        self.blur_button.setChecked(self.settings.data["blur_translation"])
+        self.blur_button.setToolTip("Blur translation to test yourself (B)")
+        row.addWidget(self.blur_button)
+        self.study_button = ui.Button("Style", self.open_study_style, kind="quiet", symbol="style")
+        self.study_button.setIconSize(QSize(16, 16))
+        self.study_button.setToolTip("Subtitle style, karaoke, readings and background")
+        row.addWidget(self.study_button)
+        subtitles = ui.Button("Subtitles", self.track_dialog.show, kind="quiet", symbol="subs")
+        subtitles.setIconSize(QSize(16, 16))
+        row.addWidget(subtitles)
         icon_button("full", "Fullscreen", self.fullscreen, row)
         self.timing_dialog = QDialog(self.track_dialog)
         self.timing_dialog.setWindowTitle("Subtitle timing")
@@ -796,6 +902,10 @@ class Window(QMainWindow):
             label = "Included in movie"
             if combo.currentText() != language_name(self.language_code(slot)):
                 label += " · " + combo.currentText()
+        elif isinstance(source, tuple) and source[0] == "remote":
+            track = source[1]
+            prefix = "Online auto-captions" if track.get("auto") else "Online subtitles"
+            label = f"{prefix} · {combo.currentText()}"
         else:
             label = combo.currentText() or "Off"
         self.track_sources[slot].setText(label)
@@ -807,14 +917,25 @@ class Window(QMainWindow):
     def populate_source_menu(self, slot, menu):
         menu.clear()
         combo = self.track_boxes[slot]
+        auto_items = []
         for index in range(1, combo.count()):
             data = combo.itemData(index)
             if isinstance(data, tuple) and data[0] in ("speech", "translation"):
+                continue
+            if isinstance(data, tuple) and data[0] == "remote" and data[1].get("auto"):
+                auto_items.append(index)
                 continue
             action = menu.addAction(combo.itemText(index))
             action.setCheckable(True)
             action.setChecked(index == combo.currentIndex())
             action.triggered.connect(lambda _, i=index: self.choose_source(slot, i))
+        if auto_items:
+            auto_menu = menu.addMenu("Auto-captions")
+            for index in auto_items:
+                action = auto_menu.addAction(combo.itemText(index))
+                action.setCheckable(True)
+                action.setChecked(index == combo.currentIndex())
+                action.triggered.connect(lambda _, i=index: self.choose_source(slot, i))
         menu.addSeparator()
         menu.addAction("Find subtitles…", lambda: self.download_subtitles(slot))
         menu.addAction("Load file…", lambda: self.open_subtitles(slot))
@@ -838,12 +959,16 @@ class Window(QMainWindow):
 
     def populate_more_menu(self, menu):
         menu.clear()
+        menu.addAction("Study & style…", self.open_study_style)
         menu.addAction("Adjust timing…", self.timing_dialog.show)
         exports = menu.addMenu("Export subtitles")
         for slot in (1, 0):
             action = exports.addAction(language_name(self.language_code(slot)))
             action.setEnabled(bool(self.timelines[slot].cues))
             action.triggered.connect(lambda _, s=slot: self.export_track(s))
+        anki_count = self.vocab.card_count()
+        anki_action = menu.addAction(f"Export Anki deck ({anki_count})…" if anki_count else "Export Anki deck…", self.export_anki_deck)
+        anki_action.setEnabled(anki_count > 0)
         if self.audio_tracks.count() > 1:
             audio = menu.addMenu("Audio track")
             for i in range(self.audio_tracks.count()):
@@ -851,6 +976,16 @@ class Window(QMainWindow):
                 action.setCheckable(True)
                 action.setChecked(i == self.audio_tracks.currentIndex())
                 action.triggered.connect(lambda _, index=i: self.choose_audio(index))
+
+    def open_study_style(self):
+        self.study_dialog.refresh_from_settings()
+        self.study_dialog.show()
+        self.study_dialog.raise_()
+
+    def _on_study_style_changed(self):
+        self._last_study_key = None
+        self.apply_theme()
+        self.tick()
 
     def setup_languages(self):
         if not self.settings.data["languages_chosen"]:
@@ -863,12 +998,16 @@ class Window(QMainWindow):
     def study_slot(self):
         return 1 if self.timelines[1].cues else 0
 
+    def interactive_subtitles_enabled(self):
+        return self.settings.data.get("subtitle_style", "Tiles") in ("Tiles", "Calm")
+
     def apply_theme(self):
         s = self.settings.data
         from PySide6.QtGui import QColor
         background = s["background"] if QColor(s["background"]).isValid() else "#17191f"
         accent = s["accent"] if QColor(s["accent"]).isValid() else "#8cb8ff"
         self.setStyleSheet(ui.stylesheet(background, accent))
+        fonts = []
         for i, label in enumerate(self.labels):
             size = s['font_size'] if i == 0 else s['secondary_size']
             family = s['font_family'] if i == 0 else s['secondary_font_family']
@@ -880,6 +1019,7 @@ class Window(QMainWindow):
             weight = s['font_weight'] if i == 0 else s['secondary_font_weight']
             if weight:
                 font.setWeight(QFont.Weight(weight))
+            fonts.append(font)
             label.setFont(font)
             label.document().setDefaultFont(font)
             color = s['primary_color'] if i == 0 else s['secondary_color']
@@ -888,6 +1028,37 @@ class Window(QMainWindow):
             label.setStyleSheet(f"font-weight: {int(weight_css)}; font-size: {size}px; color: {color}; padding: 3px; background: rgba({bg.red()}, {bg.green()}, {bg.blue()}, {round(s['subtitle_opacity'] * 2.55)}); border-radius: 4px;")
             label.setOutline(s["subtitle_stroke"], s["subtitle_stroke_width"])
             label.update_height()
+        interactive = self.interactive_subtitles_enabled()
+        for label in self.labels:
+            label.setVisible(not interactive)
+        self.study_overlay.karaoke.configure(
+            word_font=fonts[1],
+            text_color=s["secondary_color"],
+            subtitle_style=s.get("subtitle_style", "Tiles"),
+            karaoke_mode=s.get("karaoke_mode", "Word"),
+            show_readings=s.get("show_readings", True),
+            show_romanization=s.get("show_romanization", True),
+            color_noun_gender=s.get("color_noun_gender", True),
+            stroke_color=s["subtitle_stroke"],
+            stroke_width=s["subtitle_stroke_width"],
+        )
+        self.study_overlay.configure_backdrop(
+            s["subtitle_background"],
+            s["subtitle_opacity"],
+            s.get("subtitle_box_style", "Card"),
+            s["gap"],
+        )
+        self.study_overlay.configure_translation(
+            fonts[0],
+            s["primary_color"],
+            s.get("blur_translation", False),
+        )
+        if hasattr(self, "blur_button"):
+            self.blur_button.blockSignals(True)
+            self.blur_button.setChecked(bool(s.get("blur_translation", False)))
+            self.blur_button.blockSignals(False)
+        if hasattr(self, "study_dialog"):
+            self.study_dialog.refresh_from_settings()
         self.video.aspect = s["video_aspect"]
         self.video.custom_aspect = s["custom_aspect"]
         self.apply_audio_device()
@@ -896,6 +1067,7 @@ class Window(QMainWindow):
         self.subtitle_box.layout().setSpacing(s["gap"])
         self.subtitle_box.layout().setContentsMargins(16, 8, 16, s["bottom"])
         self.subtitle_box.setStyleSheet("background: transparent;")
+        self._last_study_key = None
         self.video.arrange()
         if hasattr(self, "playback"):
             self.playback.set_audio_delay(s["audio_delay"])
@@ -954,7 +1126,8 @@ class Window(QMainWindow):
                 for slot, path in enumerate(subtitles):
                     if path:
                         self.load_subtitles(path, slot)
-            self.task(lambda: services.resolve_url(url, self.settings.data["online_quality"]), opened, generation)
+            cookies = self.settings.data.get("yt_cookies_browser", "None")
+            self.task(lambda: services.resolve_url(url, self.settings.data["online_quality"], cookies), opened, generation)
 
     def open_media(self, source, title=None):
         self.set_transcript_follow(True)
@@ -964,14 +1137,15 @@ class Window(QMainWindow):
         self.generation += 1
         self.url_request += 1
         self.original_source = source
+        online_subtitles = list(getattr(source, "subtitles", []) or [])
         if self.media_proxy:
             self.media_proxy.close()
             self.media_proxy = None
-        if getattr(source, 'headers', None):
+        if getattr(source, 'headers', None) or getattr(source, 'audio_headers', None):
             self.media_proxy = MediaProxy()
-            video = self.media_proxy.url_for(str(source), source.headers)
-            audio = self.media_proxy.url_for(source.audio_url, source.headers) if source.audio_url else ''
-            source = services.ResolvedURL(video, audio)
+            video = self.media_proxy.url_for(str(source), getattr(source, 'headers', None))
+            audio = self.media_proxy.url_for(source.audio_url, getattr(source, 'audio_headers', None) or getattr(source, 'headers', None)) if getattr(source, 'audio_url', '') else ''
+            source = services.ResolvedURL(video, audio, subtitles=online_subtitles)
         self.source = source
         self.media_path = str(self.original_source)
         self.playback.external_audio = getattr(source, "audio_url", "")
@@ -988,8 +1162,10 @@ class Window(QMainWindow):
         self.translated_cues.clear()
         self.last_primary = ""
         self.last_cues = []
+        self._last_study_key = None
         self.loop.setChecked(False)
         self.tracks = []
+        self.online_subtitles = online_subtitles
         self.discovery_revisions = self.track_generation.copy()
         self.tracks_discovered = False
         self.live_ocr.setChecked(True)
@@ -1002,19 +1178,86 @@ class Window(QMainWindow):
             combo.addItem("Off", None)
         self.media_title.setText(title or Path(source).name)
         self.media_title.setToolTip(self.media_title.text())
+        self.title_divider.setVisible(bool(self.media_title.text()))
         self.setWindowTitle(self.media_title.text())
         self.player.setSource(QUrl(source) if source.startswith(("http://", "https://")) else QUrl.fromLocalFile(str(Path(source).resolve())))
         self.playback.set_audio_delay(self.settings.data["audio_delay"])
         self.player.play()
         self.refresh_sidebar()
         self.statusBar().clearMessage()
-        self.task(lambda: services.subtitle_tracks(source), self.set_tracks, self.generation)
+        if online_subtitles:
+            self.set_online_tracks(online_subtitles)
+            self.task(lambda: services.subtitle_tracks(source), self.set_tracks, self.generation, failed=lambda _msg: None)
+        else:
+            self.task(lambda: services.subtitle_tracks(source), self.set_tracks, self.generation)
         if not source.startswith(("http://", "https://")):
+            self._autoload_local_sidecars(Path(source))
+
+    def _autoload_local_sidecars(self, media_file: Path):
+        """Auto-load language-tagged sidecar subtitles (e.g. movie.ja.srt, movie.en.srt) or default movie.srt."""
+        loaded_slots = set()
+        for slot in (0, 1):
+            code = self.language_code(slot).split("-")[0].lower()
+            if not code:
+                continue
             for suffix in (".srt", ".ass", ".vtt"):
-                sidecar = Path(source).with_suffix(suffix)
+                tagged = media_file.with_name(f"{media_file.stem}.{code}{suffix}")
+                if tagged.exists():
+                    self.load_subtitles(str(tagged), slot)
+                    loaded_slots.add(slot)
+                    break
+        if 0 not in loaded_slots:
+            for suffix in (".srt", ".ass", ".vtt"):
+                sidecar = media_file.with_suffix(suffix)
                 if sidecar.exists():
                     self.load_subtitles(str(sidecar), 0)
                     break
+
+    def _resolve_locale_language(self, code: str):
+        if not code:
+            return QLocale.Language.AnyLanguage
+        lang = QLocale.codeToLanguage(code)
+        if lang == QLocale.Language.AnyLanguage:
+            base = code.split("-")[0].split("_")[0]
+            lang = QLocale.codeToLanguage(base)
+        return lang
+
+    def _matches_language(self, track_code: str, target_code: str) -> bool:
+        if not track_code or not target_code:
+            return False
+        t_lang = self._resolve_locale_language(track_code)
+        target_lang = self._resolve_locale_language(target_code)
+        if t_lang != QLocale.Language.AnyLanguage and target_lang != QLocale.Language.AnyLanguage:
+            return t_lang == target_lang
+        return track_code.split("-")[0].split("_")[0].lower() == target_code.split("-")[0].split("_")[0].lower()
+
+    def set_online_tracks(self, tracks):
+        """Populate YouTube / online subtitle tracks and auto-select matching study languages."""
+        self.online_subtitles = list(tracks)
+        self.tracks_discovered = True
+        for slot, combo in enumerate(self.track_boxes):
+            chosen = None
+            chosen_auto = True
+            target = self.language_code(slot)
+            for track in tracks:
+                code = track.get("language", "")
+                language = self._resolve_locale_language(code)
+                label = track.get("title") or code
+                if language != QLocale.Language.AnyLanguage:
+                    name = QLocale.languageToString(language)
+                    if name.casefold() not in label.casefold():
+                        label = f"{name} · {label}"
+                combo.addItem(label, ("remote", track))
+                if self._matches_language(code, target):
+                    is_auto = bool(track.get("auto"))
+                    if chosen is None or (chosen_auto and not is_auto):
+                        chosen = combo.count() - 1
+                        chosen_auto = is_auto
+            if (chosen is not None and self.track_generation[slot] == self.discovery_revisions[slot]
+                    and combo.currentIndex() == 0):
+                combo.setCurrentIndex(chosen)
+                self.select_track(slot, chosen)
+        self.apply_translation_fallback()
 
     def set_tracks(self, tracks):
         self.tracks = tracks
@@ -1210,6 +1453,22 @@ class Window(QMainWindow):
                 self.timelines[slot] = copy.deepcopy(data[1])
                 self.refresh_sidebar()
                 self.tick()
+            elif data[0] == "remote":
+                track = data[1]
+                self.read_completed[slot] = False
+                self.statusBar().showMessage("Downloading captions…")
+                def remote_done(timeline):
+                    if revision == self.track_generation[slot]:
+                        self.read_completed[slot] = True
+                        timeline.offset = self.offset_boxes[slot].value()
+                        self.timelines[slot] = timeline
+                        self.refresh_sidebar()
+                        self.tick()
+                        if slot == 0:
+                            self.apply_translation_fallback()
+                        self.statusBar().showMessage(f"Loaded {len(timeline.cues)} captions", 2500)
+                self.task(lambda t=track: services.load_remote_subtitles(t), remote_done, self.generation,
+                          self.track_error_handler(slot, revision))
             else:
                 self.load_subtitles(data[1], slot)
         else:
@@ -1289,17 +1548,32 @@ class Window(QMainWindow):
         self.end_time.setText(clock(self.player.duration()))
         self.tick()
 
+    def update_karaoke_progress(self):
+        if self._closing or not self.interactive_subtitles_enabled():
+            return
+        if not self.study_overlay.isVisible() or self.settings.data.get("karaoke_mode") == "Off":
+            return
+        study_slot = self.study_slot()
+        pos = self.player.position() - self.timelines[study_slot].offset
+        self.study_overlay.karaoke.set_position(pos)
+
     def tick(self):
         if self._closing:
             return
         position = self.player.position()
         primary = self.timelines[0].active(position)
+        active_by_slot = [[], []]
+        texts_by_slot = ["", ""]
+        markups_by_slot = ["", ""]
         for slot in range(2):
             active = primary if slot == 0 else self.timelines[slot].active(position)
             if self.hidden_subtitles[slot]:
                 active = []
+            active_by_slot[slot] = active
             text = "\n".join(c.text for c in active if c.text)
             markup = "<br>".join(c.markup or html.escape(c.text).replace("\n", "<br>") for c in active if c.text)
+            texts_by_slot[slot] = text
+            markups_by_slot[slot] = markup
             if self._last_markup[slot] != (markup, text):
                 self._last_markup[slot] = (markup, text)
                 if markup:
@@ -1323,6 +1597,32 @@ class Window(QMainWindow):
                 bitmap.show()
             else:
                 bitmap.hide()
+
+        # Render unified interactive karaoke & blur study overlay
+        if self.interactive_subtitles_enabled():
+            study_slot = self.study_slot()
+            trans_slot = 1 - study_slot if self.timelines[1].cues else None
+            study_cues = [c for c in active_by_slot[study_slot] if c.text]
+            study_text = texts_by_slot[study_slot]
+            trans_text = texts_by_slot[trans_slot] if trans_slot is not None else ""
+            trans_markup = markups_by_slot[trans_slot] if trans_slot is not None else ""
+            study_lang = self.language_code(study_slot)
+            color_gender = bool(self.settings.data.get("color_noun_gender", True))
+            cue_bounds = tuple((c.start, c.end, len(c.words or ())) for c in study_cues)
+            study_key = (study_slot, study_text, study_lang, trans_text, trans_markup, color_gender, cue_bounds)
+            if study_key != self._last_study_key:
+                self._last_study_key = study_key
+                tokens = []
+                for cue in study_cues:
+                    analyzed = analyze_subtitle(cue.text, study_lang, color_gender=color_gender)
+                    tokens.extend(assign_word_timings(analyzed, cue.start, cue.end, cue.words))
+                self.study_overlay.karaoke.set_tokens(tokens)
+                self.study_overlay.translation.set_content(trans_text, trans_markup)
+            self.study_overlay.karaoke.set_position(position - self.timelines[study_slot].offset)
+            self.study_overlay.setVisible(self.study_overlay.has_content())
+        else:
+            self.study_overlay.hide()
+
         if self.debug_label.isVisible():
             frame = self.video.video_item.videoSink().videoFrame()
             self.debug_label.setText(f"{frame.width()} × {frame.height()}  |  {position} / {self.player.duration()} ms  |  {self.player.playbackRate():g}×  |  ASR: {self.settings.data['asr_engine']}")
@@ -1465,7 +1765,71 @@ class Window(QMainWindow):
         menu.addAction("Translate selection", lambda: self.lookup(text, slot))
         menu.exec(pos)
 
-    def lookup(self, text, slot=1):
+    def study_context_menu(self, token, global_pos):
+        slot = self.study_slot()
+        text = token.text if token else self.labels[slot].text()
+        self.show_word_menu(text, global_pos, slot)
+
+    def pronounce_word(self, word, language, slow=False):
+        """Play word pronunciation at normal or slow speed using cached TTS audio with offline fallback."""
+        def play_file(audio_path):
+            if self._closing:
+                return
+            if self._tts_player is None:
+                self._tts_player = QMediaPlayer(self)
+                self._tts_audio = QAudioOutput(self)
+                self._tts_audio.setVolume(min(1.0, self.audio.volume() or 0.8))
+                self._tts_player.setAudioOutput(self._tts_audio)
+            self._tts_player.stop()
+            self._tts_player.setSource(QUrl.fromLocalFile(str(audio_path)))
+            self._tts_player.setPlaybackRate(0.65 if slow else 1.0)
+            self._tts_player.play()
+
+        def fallback(_msg):
+            if not speak_offline_fallback(word, language, slow=slow):
+                self.statusBar().showMessage("Pronunciation audio unavailable offline", 4000)
+
+        self.task(lambda: fetch_tts_audio(word, language), play_file, failed=fallback)
+
+    def export_anki_deck(self):
+        if not self.vocab.card_count():
+            self.statusBar().showMessage("No saved Anki cards yet — tap any word and click + Anki", 4000)
+            return
+        deck = self.settings.data.get("anki_deck", "LIDS Player")
+        path, _ = QFileDialog.getSaveFileName(self, "Export Anki deck", "lids-player-anki.tsv", "Anki TSV (*.tsv);;Text (*.txt)")
+        if path:
+            count = self.vocab.export_anki_tsv(path, deck_name=deck)
+            self.statusBar().showMessage(f"Exported {count} Anki cards to {Path(path).name}", 4000)
+
+    def toggle_blur_translation(self):
+        self.settings.data["blur_translation"] = not self.settings.data.get("blur_translation", False)
+        self.apply_theme()
+        self.statusBar().showMessage("Translation blur " + ("on (hover to reveal)" if self.settings.data["blur_translation"] else "off"), 2500)
+
+    def cycle_karaoke_mode(self):
+        modes = ["Word", "Sweep", "Off"]
+        current = self.settings.data.get("karaoke_mode", "Word")
+        nxt = modes[(modes.index(current) + 1) % len(modes)] if current in modes else "Word"
+        self.settings.data["karaoke_mode"] = nxt
+        self.apply_theme()
+        self.statusBar().showMessage(f"Karaoke: {nxt}", 2500)
+
+    def cycle_subtitle_style(self):
+        styles = ["Tiles", "Calm", "Classic"]
+        current = self.settings.data.get("subtitle_style", "Tiles")
+        nxt = styles[(styles.index(current) + 1) % len(styles)] if current in styles else "Tiles"
+        self.settings.data["subtitle_style"] = nxt
+        self.apply_theme()
+        self.tick()
+        self.statusBar().showMessage(f"Subtitle style: {nxt}", 2500)
+
+    def toggle_study_flag(self, key, label):
+        self.settings.data[key] = not self.settings.data.get(key, True)
+        self.apply_theme()
+        self.tick()
+        self.statusBar().showMessage(f"{label} " + ("on" if self.settings.data[key] else "off"), 2500)
+
+    def lookup(self, text, slot=1, token=None, anchor=None):
         if self.lookup_dialog:
             self.lookup_dialog.close()
         resume = self.settings.data["pause_on_lookup"] and self.player.isPlaying()
@@ -1473,72 +1837,166 @@ class Window(QMainWindow):
         if self.settings.data['pause_on_lookup']:
             self.player.pause()
         position = self.player.position()
-        dialog = QDialog(self)
-        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        dialog.setWindowTitle("Word lookup")
-        dialog.resize(340, 176)
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(18, 16, 18, 14)
-        original = QLabel(text)
-        original.setObjectName("Heading")
-        original.setWordWrap(True)
-        original.setTextFormat(Qt.TextFormat.PlainText)
-        original.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(original)
-        language = QLabel(language_name(self.language_code(1-slot)))
-        language.setObjectName("Muted")
-        layout.addWidget(language)
-        result = QTextBrowser()
-        result.setObjectName("LookupResult")
-        result.setFrameShape(QFrame.Shape.NoFrame)
-        result.setAccessibleName("Translation")
-        result.setPlainText('Translating…')
-        layout.addWidget(result)
-        row = QHBoxLayout()
-        row.addStretch()
-        def copy_word():
-            QApplication.clipboard().setText(text)
-            copy_button.setText("Copied")
-        copy_button = self.button("Copy word", copy_word, row)
-        self.button('Search in browser', lambda: QDesktopServices.openUrl(QUrl(self.settings.data['search_url'].replace('{word}', quote(text, safe='')))), row)
-        layout.addLayout(row)
+        source_lang = self.language_code(slot)
+        target_lang = self.language_code(1 - slot)
+
+        # Ensure we have linguistic metadata even when triggered from the transcript or classic label
+        if token is None:
+            analyzed = analyze_subtitle(text, source_lang, color_gender=bool(self.settings.data.get("color_noun_gender", True)))
+            token = next((t for t in analyzed if not t.is_punctuation), None)
+        lemma = token.lemma if token and token.lemma else text
+        sentence = self.labels[slot].text()
+        translation_line = self.labels[1 - slot].text()
+
+        dialog = WordPopover(
+            self,
+            word=text,
+            target_language_name=language_name(target_lang),
+            token=token,
+            known=self.vocab.is_known(source_lang, text, lemma),
+            saved_anki=self.vocab.has_anki_card(source_lang, text),
+            search_url=self.settings.data["search_url"],
+            emoji=word_emoji(text, lemma),
+        )
         self.lookup_dialog = dialog
+        gloss_state = {"gloss": "", "context": ""}
+
         def dismissed(_code):
+            self.study_overlay.karaoke.clear_selection()
             if self.lookup_dialog is dialog:
                 self.lookup_dialog = None
                 if resume and not self._closing and self.generation == generation and self.player.position() == position:
                     self.player.play()
+
         dialog.finished.connect(dismissed)
+        dialog.sayRequested.connect(lambda slow: self.pronounce_word(text, source_lang, slow=slow))
+
+        def on_known(checked):
+            self.vocab.set_known(source_lang, text, checked, lemma)
+            self.study_overlay.karaoke.update()
+            self.study_dialog.refresh_from_settings()
+
+        dialog.knownToggled.connect(on_known)
+
+        def save_anki():
+            card = AnkiCard(
+                word=text,
+                language=source_lang,
+                meaning=gloss_state["gloss"] or dialog.result_browser.toPlainText().strip(),
+                reading=(token.full_reading or token.reading) if token else "",
+                romanization=token.romanization if token else "",
+                context_meaning=gloss_state["context"] or gloss_state["gloss"],
+                sentence=sentence,
+                translation=translation_line,
+                pos=token.pos if token else "",
+                gender=token.gender if token else "",
+                article=token.article if token else "",
+                media_title=self.media_title.text(),
+                timestamp_ms=position,
+            )
+            self.vocab.add_anki_card(card)
+            self.study_dialog.refresh_from_settings()
+            deck = self.settings.data.get("anki_deck", "LIDS Player")
+            model = self.settings.data.get("anki_model", "Basic")
+            url = self.settings.data.get("anki_connect_url", "http://127.0.0.1:8765")
+            dialog.set_anki_status("Saving…", saved=False)
+
+            def anki_ok(_note_id):
+                from shiboken6 import isValid
+                if isValid(dialog):
+                    dialog.set_anki_status("✓ Added to Anki", saved=True)
+                self.statusBar().showMessage(f'Saved "{text}" to Anki deck "{deck}"', 3500)
+
+            def anki_local(_msg):
+                from shiboken6 import isValid
+                if isValid(dialog):
+                    dialog.set_anki_status("✓ Saved for Anki", saved=True)
+                self.statusBar().showMessage(
+                    f'Saved "{text}" to Anki queue ({self.vocab.card_count()} cards — export via Style → Export Anki)', 5000
+                )
+
+            self.task(lambda: send_to_anki_connect(card, url=url, deck=deck, model=model), anki_ok, failed=anki_local)
+
+        dialog.ankiRequested.connect(save_anki)
+
+        def run_ai_explain():
+            dialog.ai_button.setEnabled(False)
+            dialog.set_ai_explanation("Thinking…")
+            snapshot = dict(self.settings.data)
+
+            def ai_done(explanation):
+                from shiboken6 import isValid
+                if isValid(dialog):
+                    dialog.set_ai_explanation(explanation)
+                    dialog.ai_button.setEnabled(True)
+
+            def ai_fail(msg):
+                from shiboken6 import isValid
+                if isValid(dialog):
+                    dialog.set_ai_explanation(f"AI explanation unavailable: {msg}")
+                    dialog.ai_button.setEnabled(True)
+
+            self.task(
+                lambda: explain_with_ai(
+                    text, language_name(source_lang), language_name(target_lang),
+                    sentence, translation_line, snapshot, token=token, gloss=gloss_state["gloss"],
+                ),
+                ai_done, failed=ai_fail,
+            )
+
+        dialog.aiRequested.connect(run_ai_explain)
+
         dialog.show()
-        point = QCursor.pos()
+        dialog.adjustSize()
+        point = anchor if anchor is not None else QCursor.pos()
         screen = QApplication.screenAt(point) or self.screen()
         bounds = screen.availableGeometry().adjusted(8, 8, -8, -8)
         frame = dialog.frameGeometry()
-        x = max(bounds.left(), min(point.x(), bounds.right() - frame.width()))
-        y = point.y() - frame.height() - 12
+        x = max(bounds.left(), min(point.x() - frame.width() // 2 if anchor is not None else point.x(), bounds.right() - frame.width()))
+        y = point.y() - frame.height() - 14
         if y < bounds.top():
-            y = min(bounds.bottom() - frame.height(), point.y() + 18)
+            y = min(bounds.bottom() - frame.height(), point.y() + 20)
         dialog.move(x, max(bounds.top(), y))
-        translator = services.Translator(dict(self.settings.data, source=self.language_code(slot), target=self.language_code(1-slot)))
+
+        translator = services.Translator(dict(self.settings.data, source=source_lang, target=target_lang))
+
         def display(value):
             from shiboken6 import isValid
-            if isValid(result):
-                result.setPlainText(value)
-        retry = self.button("Try again", lambda: translate_word(), row)
-        retry.hide()
+            gloss_state["gloss"] = value
+            if isValid(dialog):
+                dialog.set_translation(value)
+                emoji = word_emoji(text, lemma, value)
+                if emoji and not dialog.emoji_label.text():
+                    dialog.emoji_label.setText(emoji)
+                    dialog.emoji_label.show()
 
         def failed(message):
             from shiboken6 import isValid
-            if isValid(result):
-                display("Translation unavailable.")
-                result.setToolTip(message)
-                retry.show()
+            if isValid(dialog):
+                dialog.result_browser.setPlainText("Translation unavailable.")
+                dialog.result_browser.setToolTip(message)
+                dialog.retry_button.show()
 
         def translate_word():
-            retry.hide()
-            display("Translating…")
+            dialog.retry_button.hide()
+            dialog.result_browser.setPlainText("Translating…")
             self.task(lambda: translator.translate(text), display, failed=failed)
+
+        dialog.retry_button.clicked.connect(translate_word)
         translate_word()
+
+        # Enrich dictionary entries & reading in the background without blocking gloss translation
+        def dict_done(info):
+            from shiboken6 import isValid
+            if info.get("context_meaning"):
+                gloss_state["context"] = info["context_meaning"]
+            if isValid(dialog):
+                dialog.set_dictionary_info(info)
+
+        self.task(
+            lambda: lookup_dictionary(text, source_lang, target_lang, sentence, translation_line, token=token),
+            dict_done, failed=lambda _msg: None,
+        )
 
     def show_generated_source(self, slot, kind, label):
         self.cancel_readers(slot)
@@ -1957,6 +2415,13 @@ class Window(QMainWindow):
             "Seek forward large": lambda: self.player.setPosition(self.player.position() + 60000),
             "Seek backward large": lambda: self.player.setPosition(max(0, self.player.position() - 60000)),
             "Fullscreen on": self.showFullScreen, "Fullscreen off": self.showNormal,
+            "Blur translation": self.toggle_blur_translation,
+            "Cycle karaoke mode": self.cycle_karaoke_mode,
+            "Cycle subtitle style": self.cycle_subtitle_style,
+            "Toggle readings": lambda: self.toggle_study_flag("show_readings", "Readings"),
+            "Toggle romanization": lambda: self.toggle_study_flag("show_romanization", "Romanization"),
+            "Toggle noun genders": lambda: self.toggle_study_flag("color_noun_gender", "Noun gender colors"),
+            "Export Anki deck": self.export_anki_deck,
             "Close window": self.close, "Screenshot": self.screenshot, "Open current folder": self.open_folder, "Quit": QApplication.instance().closeAllWindows,
         }
         for name, callback in callbacks.items():
@@ -1977,7 +2442,7 @@ class Window(QMainWindow):
         groups = {
             "&File": ("New window", "Open media", "Open URL", "Reload media", "Close window", "Settings", "Quit"),
             "&Playback": ("Play / pause", "Previous subtitle", "Next subtitle", "Seek backward", "Seek forward", "Mute", "Speed up", "Speed down"),
-            "&Subtitles": ("Primary subtitles", "Secondary subtitles", "Download subtitles", "Export subtitles", "Search subtitles"),
+            "&Subtitles": ("Primary subtitles", "Secondary subtitles", "Blur translation", "Cycle karaoke mode", "Cycle subtitle style", "Download subtitles", "Export subtitles", "Export Anki deck", "Search subtitles"),
             "&View": ("Sidebar", "Fullscreen", "Always on top"),
             "&Window": ("Clone window",),
             "&Help": ("Cheat sheet",),
@@ -1996,7 +2461,7 @@ class Window(QMainWindow):
             menu.addAction(actions[name])
         for title, names in {
             'Playback': ['Play / pause', 'Stop', 'Frame forward', 'Frame backward', 'Reverse playback', 'Loop media', 'Record', 'Screenshot'],
-            'Subtitles': ['Primary subtitles', 'Secondary subtitles', 'Primary visibility', 'Secondary visibility', 'Export subtitles', 'Download subtitles'],
+            'Subtitles': ['Primary subtitles', 'Secondary subtitles', 'Blur translation', 'Cycle karaoke mode', 'Cycle subtitle style', 'Primary visibility', 'Secondary visibility', 'Export subtitles', 'Export Anki deck', 'Download subtitles'],
             'Video': ['Zoom in', 'Zoom out', 'Rotate video', 'Keep aspect ratio', 'Reset all'],
             'Window': ['New window', 'Clone window', 'Always on top', 'Fullscreen', 'Debug information', 'Restart', 'Show controls', 'Hide controls']
         }.items():
@@ -2225,8 +2690,8 @@ class Window(QMainWindow):
         layout = QVBoxLayout(dialog)
         text = QTextBrowser()
         rows = "".join(f"<tr><td>{html.escape(name)}</td><td>{html.escape(', '.join(keys))}</td></tr>" for name, keys in self.settings.data["shortcuts"].items())
-        text.setHtml("<h2>Watch and learn</h2><p>Open a file or URL. Load two subtitle tracks, or generate speech subtitles and translate them. Click a sidebar line to seek. Select subtitle text and right-click to copy, search or translate it.</p>"
-                     "<p>Use the delay controls to sync each track. Repeat line loops the current subtitle. Settings controls subtitle sizes, spacing, translation, speech recognition and shortcuts. Separate multiple shortcuts with semicolons.</p>"
+        text.setHtml("<h2>Watch and learn</h2><p>Open a local video or YouTube URL. Load dual subtitles, pick YouTube captions, or generate speech subtitles and translate them. Tap any word for readings, pronunciation (Say / Slowly), dictionary definitions, Anki export, and AI explanations.</p>"
+                     "<p>Use Style to switch between Tiles, Calm, and Classic subtitles, Word or Sweep karaoke, furigana &amp; romanization, noun gender colors (der/die/das), text size, background opacity, and Blur translation (B) to test yourself.</p>"
                      "<p>For Yomitan or 10ten, enable automatic subtitle copying and use your browser extension's clipboard workflow.</p>"
                      "<table cellpadding='7'>" + rows + "</table>")
         layout.addWidget(text)
@@ -2257,6 +2722,10 @@ class Window(QMainWindow):
             self.playback.close()
         except Exception:
             pass  # Closing must still release the player if a recording failed.
+        if self._tts_player is not None:
+            self._tts_player.stop()
+            self._tts_player.setSource(QUrl())
+            self._tts_player.setAudioOutput(None)
         self.player.stop()
         # Release the decoding engine while its Python-owned outputs are alive.
         # Leaving the source attached defers audio-renderer destruction until
@@ -2267,6 +2736,7 @@ class Window(QMainWindow):
         if self.media_proxy:
             self.media_proxy.close()
             self.media_proxy = None
+        self.karaoke_timer.stop()
         self.timer.stop()
         self.generation += 1
         self.settings.save()
